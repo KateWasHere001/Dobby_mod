@@ -2,6 +2,31 @@
 
 #include "PlatformUnifiedInterface/MemoryAllocator.h"
 
+namespace {
+
+// Code arenas used to be anonymous mappings (PROT_NONE, then mprotect'd RX by
+// allocateCodeMemoryArena), i.e. an "anonymous executable memory" region that injection
+// detectors flag and that kernel-side path hiding (SUSFS sus_map) cannot cover. The host
+// prepares a memfd pool while the process is still in the zygote SELinux domain (pages appear as
+// `/memfd:jit-cache (deleted)`, like ART's JIT cache); take a page-aligned arena from it when
+// available. The address returned here is the read/execute alias, and DobbyCodePatch() writes
+// through the host's writable alias of the same pages. A memfd created here -- in the
+// app/system_server domain -- is labelled <domain>_tmpfs and the kernel refuses PROT_EXEC on it
+// (system_server crashes), so the fallback is the old anonymous allocation, never a locally
+// created memfd.
+extern "C" void *vector_exec_pool_alloc(size_t size) __attribute__((weak));
+
+}  // namespace
+
+static void *AllocateCodeArena(size_t size) {
+  if (vector_exec_pool_alloc != nullptr) {
+    if (void *arena = vector_exec_pool_alloc(size)) {
+      return arena;
+    }
+  }
+  return OSMemory::Allocate(size, kNoAccess);
+}
+
 MemBlock *MemoryArena::allocMemBlock(size_t size) {
   // insufficient memory
   if (this->end - this->cursor_addr < size) {
@@ -24,7 +49,7 @@ MemoryAllocator *MemoryAllocator::SharedAllocator() {
 CodeMemoryArena *MemoryAllocator::allocateCodeMemoryArena(uint32_t size) {
   CHECK_EQ(size % OSMemory::PageSize(), 0);
   uint32_t arena_size = size;
-  auto arena_addr = OSMemory::Allocate(arena_size, kNoAccess);
+  auto arena_addr = AllocateCodeArena(arena_size);
   OSMemory::SetPermission(arena_addr, arena_size, kReadExecute);
 
   auto result = new CodeMemoryArena((addr_t)arena_addr, (size_t)arena_size);
